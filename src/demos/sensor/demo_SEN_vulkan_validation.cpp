@@ -427,6 +427,21 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             bench_warmup = (unsigned int)n;
+        } else if (std::strcmp(argv[i], "--res") == 0 && i + 1 < argc) {
+            // Timing mode only. A frame's cost splits into work done once per frame and work done per
+            // pixel, and one resolution cannot tell them apart. Changing it in a comparison run would
+            // silently make the images incomparable with every reference captured so far, so it is
+            // rejected outside --bench.
+            const std::string v = argv[++i];
+            const auto x = v.find('x');
+            const long w = (x == std::string::npos) ? -1 : std::atol(v.substr(0, x).c_str());
+            const long h = (x == std::string::npos) ? -1 : std::atol(v.substr(x + 1).c_str());
+            if (w < 32 || w > 7680 || h < 32 || h > 4320) {
+                std::cerr << "ERROR: --res takes WxH with 32 <= W <= 7680 and 32 <= H <= 4320\n";
+                return 1;
+            }
+            image_width = (unsigned int)w;
+            image_height = (unsigned int)h;
         } else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
             only_backend = argv[++i];
             if (only_backend != "optix" && only_backend != "vulkan") {
@@ -460,6 +475,12 @@ int main(int argc, char* argv[]) {
                       << "  --out DIR            output directory (default SENSOR_OUTPUT/vulkan_validation/)\n";
             return 1;
         }
+    }
+    if (bench_frames == 0 && (image_width != 1280 || image_height != 720)) {
+        std::cerr << "--res is for --bench runs. Every saved reference image is 1280x720, so changing\n"
+                  << "the resolution for a comparison run would produce images nothing can be compared\n"
+                  << "against.\n";
+        return 1;
     }
     if (bench_frames > 0 && only_backend.empty()) {
         std::cerr << "--bench needs --only optix or --only vulkan. With both cameras in one manager a\n"
@@ -947,11 +968,14 @@ int main(int argc, char* argv[]) {
         const double bench_step = 1e-2;
         const unsigned int wanted = bench_warmup + bench_frames;
         const int max_bench_steps = (int)(wanted * 20 + 200);
-        std::vector<double> frame_ms;
+        std::vector<double> frame_ms;    // time spent inside Update() per delivered frame
+        std::vector<double> delivery_ms; // wall time between consecutive delivered frames
         frame_ms.reserve(bench_frames);
+        delivery_ms.reserve(bench_frames);
         unsigned int produced = 0;
         unsigned int last_launch = 0;
         double accum_ms = 0.0;
+        auto last_delivery = std::chrono::steady_clock::now();
 
         std::cout << "BENCH: backend " << only_backend << ", " << bench_frames << " timed frames after "
                   << bench_warmup << " warmup, " << image_width << "x" << image_height << ", "
@@ -977,10 +1001,14 @@ int main(int argc, char* argv[]) {
                     launched = buf->LaunchedCount;
             }
             if (launched > last_launch) {
+                const auto now = std::chrono::steady_clock::now();
                 last_launch = launched;
                 ++produced;
-                if (produced > bench_warmup)
+                if (produced > bench_warmup) {
                     frame_ms.push_back(accum_ms);
+                    delivery_ms.push_back(std::chrono::duration<double, std::milli>(now - last_delivery).count());
+                }
+                last_delivery = now;
                 accum_ms = 0.0;
             }
         }
@@ -991,18 +1019,32 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        auto median_of = [](std::vector<double> v) {
+            std::sort(v.begin(), v.end());
+            return (v.size() % 2) ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+        };
         std::vector<double> sorted = frame_ms;
         std::sort(sorted.begin(), sorted.end());
-        const double median = (sorted.size() % 2) ? sorted[sorted.size() / 2]
-                                                  : 0.5 * (sorted[sorted.size() / 2 - 1] + sorted[sorted.size() / 2]);
-        double sum = 0.0;
-        for (double v : sorted)
-            sum += v;
+        const double median = median_of(frame_ms);
+        const double delivery_median = median_of(delivery_ms);
+
+        // Two numbers, because the two backends do not work the same way and only one of these is
+        // comparable between them. The OptiX engine renders on its own thread, so the time the caller
+        // spends inside Update() is a synchronisation cost with the render overlapping whatever the
+        // caller does next; the Vulkan engine has no such thread and renders inline, so for it the same
+        // measurement is the whole frame. Comparing those two directly would flatter OptiX by exactly
+        // the amount of work it hides. The interval between delivered frames is the honest comparison:
+        // it counts what the pipeline actually produces, whoever does the work and on whichever thread.
         std::cout << "BENCH RESULT " << only_backend << "  spp=" << (supersample * supersample)
-                  << "  median=" << median << " ms  min=" << sorted.front() << "  max=" << sorted.back()
-                  << "  mean=" << (sum / sorted.size()) << "  n=" << sorted.size() << "\n";
+                  << "  in_update_median=" << median << " ms  min=" << sorted.front()
+                  << "  max=" << sorted.back() << "  n=" << sorted.size()
+                  << "  delivery_median=" << delivery_median << " ms"
+                  << "  fps=" << (delivery_median > 0.0 ? 1000.0 / delivery_median : 0.0) << "\n";
         std::cout << "BENCH FRAMES";
         for (double v : frame_ms)
+            std::cout << " " << v;
+        std::cout << "\nBENCH DELIVERY";
+        for (double v : delivery_ms)
             std::cout << " " << v;
         std::cout << "\n";
         return 0;
