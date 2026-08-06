@@ -56,6 +56,8 @@
 //
 // =============================================================================
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -322,6 +324,13 @@ int main(int argc, char* argv[]) {
     std::string feature;      // mesh | texture | normalmap | opacity | envmap (Florian steps c-f)
     std::string data_dir;    // optional Chrono data directory override
     unsigned int average_frames = 1;  // validation-only temporal average
+    // Timing mode. Renders no comparison and saves no images: it reports the wall time of delivered
+    // frames instead. Deliberately paired with --only, so a bench process holds exactly ONE camera
+    // and the measurement needs no per-sensor instrumentation: with both cameras in one manager,
+    // a single ChSensorManager::Update() drives both and their costs cannot be separated.
+    unsigned int bench_frames = 0;   // > 0 enables timing mode
+    unsigned int bench_warmup = 3;   // frames rendered and discarded before timing starts
+    std::string only_backend;        // "optix" | "vulkan"; empty means both, which bench rejects
     // Stochastic configurations (environment lighting, and any noise filter) draw from per-pixel
     // RNGs that are seeded from the wall clock unless a base seed is pinned. Pinned by default here,
     // because this demo exists to compare images: without it, two runs of the same configuration
@@ -404,6 +413,26 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             average_frames = (unsigned int)n;
+        } else if (std::strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
+            const int n = std::atoi(argv[++i]);
+            if (n < 1 || n > 10000) {
+                std::cerr << "ERROR: --bench takes a frame count in 1..10000\n";
+                return 1;
+            }
+            bench_frames = (unsigned int)n;
+        } else if (std::strcmp(argv[i], "--bench-warmup") == 0 && i + 1 < argc) {
+            const int n = std::atoi(argv[++i]);
+            if (n < 0 || n > 1000) {
+                std::cerr << "ERROR: --bench-warmup takes a frame count in 0..1000\n";
+                return 1;
+            }
+            bench_warmup = (unsigned int)n;
+        } else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            only_backend = argv[++i];
+            if (only_backend != "optix" && only_backend != "vulkan") {
+                std::cerr << "ERROR: --only takes optix or vulkan\n";
+                return 1;
+            }
         } else if (std::strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
             data_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
@@ -422,12 +451,33 @@ int main(int argc, char* argv[]) {
                       << "                       reproduce, clock for the production default\n"
                       << "  --roughness R        with --material-index, override that sample's roughness,\n"
                       << "                       which is the only way to reach roughness below 0.1\n"
+                      << "  --bench N            time N delivered frames instead of comparing images;\n"
+                      << "                       needs --only, and saves nothing\n"
+                      << "  --bench-warmup N     frames discarded before timing starts (default 3)\n"
+                      << "  --only KIND          render with one backend only, optix or vulkan\n"
                       << "  --frames N           average N independently rendered frames (default 1)\n"
                       << "  --data DIR           Chrono data directory; auto-detected when omitted\n"
                       << "  --out DIR            output directory (default SENSOR_OUTPUT/vulkan_validation/)\n";
             return 1;
         }
     }
+    if (bench_frames > 0 && only_backend.empty()) {
+        std::cerr << "--bench needs --only optix or --only vulkan. With both cameras in one manager a\n"
+                  << "single Update() drives both, so a per-backend time cannot be separated; running\n"
+                  << "one backend per process is what makes the number attributable.\n";
+        return 1;
+    }
+    if (!only_backend.empty() && bench_frames == 0) {
+        std::cerr << "--only is for --bench runs. The comparison needs both cameras, so dropping one\n"
+                  << "would leave nothing to compare against.\n";
+        return 1;
+    }
+#ifndef CHRONO_HAS_OPTIX
+    if (only_backend == "optix") {
+        std::cerr << "ERROR: --only optix needs a build with CH_USE_SENSOR_OPTIX=ON.\n";
+        return 1;
+    }
+#endif
     if (roughness_override >= 0.f && material_index < 0) {
         std::cerr << "--roughness overrides one isolated sample, so it needs --material-index N.\n"
                   << "Applied to the whole sweep it would give every cube the same roughness, which\n"
@@ -831,7 +881,10 @@ int main(int argc, char* argv[]) {
 
     // Both cameras share the identical pose, resolution, FOV, gamma, supersample.
     ChFrame<double> cam_pose(camera_pos, QuatFromAngleY(camera_pitch_down));
-    const float update_rate = 30.f;
+    // 30 Hz against a 10 ms physics step means a frame every 3 or 4 steps, which is right for the
+    // comparison. Timing mode raises it to one frame per step, so a delivered frame corresponds to a
+    // single Update() and the number is not diluted by the calls that render nothing.
+    const float update_rate = (bench_frames > 0) ? 100.f : 30.f;
 
     // ------------------------------------------------------------------
     // OptiX reference camera: LEGACY direct lighting, GI off, denoiser off.
@@ -855,7 +908,8 @@ int main(int argc, char* argv[]) {
     cam_optix->SetLag(0.f);
     cam_optix->SetCollectionWindow(0.f);
     cam_optix->PushFilter(chrono_types::make_shared<ChFilterRGBA8Access>());
-    manager->AddSensor(cam_optix);
+    if (only_backend != "vulkan")
+        manager->AddSensor(cam_optix);
 #endif
 
     // ------------------------------------------------------------------
@@ -873,7 +927,86 @@ int main(int argc, char* argv[]) {
     cam_vulkan->SetLag(0.f);
     cam_vulkan->SetCollectionWindow(0.f);
     cam_vulkan->PushFilter(chrono_types::make_shared<ChFilterRGBA8Access>());
-    manager->AddSensor(cam_vulkan);
+    if (only_backend != "optix")
+        manager->AddSensor(cam_vulkan);
+
+    // ------------------------------------------------------------------
+    // Timing mode. Reports the wall time of delivered frames for the one backend this process
+    // holds, then exits without comparing or saving anything.
+    //
+    // What is inside the timer: every ChSensorManager::Update() call, which is where the render is
+    // launched, the filter graph runs, and the result is copied back. What is outside: physics, since
+    // DoStepDynamics is stepped between Update() calls and the scene is entirely fixed bodies, so
+    // including it would add a constant that has nothing to do with rendering. Scene construction and
+    // acceleration-structure build happen before the loop and are excluded by the warmup.
+    //
+    // Reported as median with min and max rather than a mean, because the first frames after warmup
+    // still catch driver and allocator effects and a mean hides them.
+    // ------------------------------------------------------------------
+    if (bench_frames > 0) {
+        const double bench_step = 1e-2;
+        const unsigned int wanted = bench_warmup + bench_frames;
+        const int max_bench_steps = (int)(wanted * 20 + 200);
+        std::vector<double> frame_ms;
+        frame_ms.reserve(bench_frames);
+        unsigned int produced = 0;
+        unsigned int last_launch = 0;
+        double accum_ms = 0.0;
+
+        std::cout << "BENCH: backend " << only_backend << ", " << bench_frames << " timed frames after "
+                  << bench_warmup << " warmup, " << image_width << "x" << image_height << ", "
+                  << (supersample * supersample) << " sample(s) per pixel\n";
+
+        for (int i = 0; i < max_bench_steps && produced < wanted; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            manager->Update();
+            accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            sys.DoStepDynamics(bench_step);  // outside the timer on purpose
+
+            unsigned int launched = 0;
+#ifdef CHRONO_HAS_OPTIX
+            if (only_backend == "optix") {
+                auto buf = cam_optix->GetMostRecentBuffer<UserRGBA8BufferPtr>();
+                if (buf && buf->Buffer)
+                    launched = buf->LaunchedCount;
+            }
+#endif
+            if (only_backend == "vulkan") {
+                auto buf = cam_vulkan->GetMostRecentBuffer<UserRGBA8BufferPtr>();
+                if (buf && buf->Buffer)
+                    launched = buf->LaunchedCount;
+            }
+            if (launched > last_launch) {
+                last_launch = launched;
+                ++produced;
+                if (produced > bench_warmup)
+                    frame_ms.push_back(accum_ms);
+                accum_ms = 0.0;
+            }
+        }
+
+        if (frame_ms.size() != bench_frames) {
+            std::cerr << "ERROR: timed " << frame_ms.size() << " of " << bench_frames
+                      << " frames; the camera did not deliver enough launches.\n";
+            return 1;
+        }
+
+        std::vector<double> sorted = frame_ms;
+        std::sort(sorted.begin(), sorted.end());
+        const double median = (sorted.size() % 2) ? sorted[sorted.size() / 2]
+                                                  : 0.5 * (sorted[sorted.size() / 2 - 1] + sorted[sorted.size() / 2]);
+        double sum = 0.0;
+        for (double v : sorted)
+            sum += v;
+        std::cout << "BENCH RESULT " << only_backend << "  spp=" << (supersample * supersample)
+                  << "  median=" << median << " ms  min=" << sorted.front() << "  max=" << sorted.back()
+                  << "  mean=" << (sum / sorted.size()) << "  n=" << sorted.size() << "\n";
+        std::cout << "BENCH FRAMES";
+        for (double v : frame_ms)
+            std::cout << " " << v;
+        std::cout << "\n";
+        return 0;
+    }
 
     // ------------------------------------------------------------------
     // Collect distinct launches. Deterministic cases use one frame. Stochastic
