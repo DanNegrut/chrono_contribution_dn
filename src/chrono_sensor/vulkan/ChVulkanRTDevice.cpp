@@ -236,12 +236,21 @@ void ChVulkanRTDevice::LoadDeviceFunctions() {
 #undef LOAD_VK_DEVICE_FUNCTION
 }
 
-uint32_t ChVulkanRTDevice::FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required_flags) const {
-    for (uint32_t i = 0; i < m_memory_properties.memoryTypeCount; ++i) {
-        const bool type_supported = (type_bits & (1u << i)) != 0;
-        const bool flags_supported = (m_memory_properties.memoryTypes[i].propertyFlags & required_flags) == required_flags;
-        if (type_supported && flags_supported)
-            return i;
+uint32_t ChVulkanRTDevice::FindMemoryType(uint32_t type_bits,
+                                          VkMemoryPropertyFlags required_flags,
+                                          VkMemoryPropertyFlags preferred_flags) const {
+    // Two passes, so a preference costs nothing where it cannot be met: first insist on the preferred
+    // flags as well, then fall back to the required ones alone.
+    for (int pass = 0; pass < 2; ++pass) {
+        const VkMemoryPropertyFlags wanted = (pass == 0) ? (required_flags | preferred_flags) : required_flags;
+        if (pass == 0 && preferred_flags == 0)
+            continue;
+        for (uint32_t i = 0; i < m_memory_properties.memoryTypeCount; ++i) {
+            const bool type_supported = (type_bits & (1u << i)) != 0;
+            const bool flags_supported = (m_memory_properties.memoryTypes[i].propertyFlags & wanted) == wanted;
+            if (type_supported && flags_supported)
+                return i;
+        }
     }
 
     std::ostringstream out;

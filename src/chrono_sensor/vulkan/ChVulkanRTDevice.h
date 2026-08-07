@@ -51,7 +51,13 @@ class CH_SENSOR_API ChVulkanRTDevice {
     const VkPhysicalDeviceProperties& GetPhysicalDeviceProperties() const { return m_properties; }
     const ChVulkanRTCapabilities& GetCapabilities() const { return m_capabilities; }
 
-    uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required_flags) const;
+    /// Choose a memory type carrying every flag in required_flags.
+    /// Flags in preferred_flags are honoured when some supported type offers them and ignored when
+    /// none does, so a caller can ask for a faster kind of memory without having to know what this
+    /// device exposes. Throws only when required_flags cannot be satisfied at all.
+    uint32_t FindMemoryType(uint32_t type_bits,
+                            VkMemoryPropertyFlags required_flags,
+                            VkMemoryPropertyFlags preferred_flags = 0) const;
 
     PFN_vkGetBufferDeviceAddressKHR vkGetBufferDeviceAddressKHR = nullptr;
     PFN_vkCreateAccelerationStructureKHR vkCreateAccelerationStructureKHR = nullptr;

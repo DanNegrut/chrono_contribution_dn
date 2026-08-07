@@ -34,10 +34,13 @@ namespace sensor {
 class CH_SENSOR_API ChVulkanRTBuffer {
   public:
     ChVulkanRTBuffer() = default;
+    /// preferred_flags names memory properties that improve this buffer's use without being needed
+    /// for correctness; they are honoured when the device offers them and dropped when it does not.
     ChVulkanRTBuffer(std::shared_ptr<ChVulkanRTDevice> device,
                      VkDeviceSize size,
                      VkBufferUsageFlags usage,
-                     VkMemoryPropertyFlags memory_flags);
+                     VkMemoryPropertyFlags memory_flags,
+                     VkMemoryPropertyFlags preferred_flags = 0);
     ~ChVulkanRTBuffer();
 
     ChVulkanRTBuffer(const ChVulkanRTBuffer&) = delete;
